@@ -100,6 +100,17 @@ func Test_Setup(t *testing.T) {
 		checkIfInjected(t, mirrorFilePath)
 	})
 
+	t.Run("it should inject a root absolute delta-streamer.js src into nested files", func(t *testing.T) {
+		mirrorFilePath := path.Join(fs.mirrorPath, "nested", "nested.html")
+		b, err := os.ReadFile(mirrorFilePath)
+		if err != nil {
+			t.Fatalf("failed to read mirrored file: %v", err)
+		}
+		if !strings.Contains(string(b), `src="/delta-streamer.js"`) {
+			t.Fatalf("expected nested mirrored file to load delta-streamer.js from root, got: %v", string(b))
+		}
+	})
+
 	checkIfDeltaStreamerExists := func(t *testing.T, filePath string) {
 		t.Helper()
 		b, err := os.ReadFile(filePath)
@@ -114,6 +125,28 @@ func Test_Setup(t *testing.T) {
 	t.Run("it should write the delta streamer file to root of mirror", func(t *testing.T) {
 		mirrorFilePath := path.Join(fs.mirrorPath, "delta-streamer.js")
 		checkIfDeltaStreamerExists(t, mirrorFilePath)
+	})
+
+	t.Run("it should mirror files when master path is relative", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(path.Join(tmpDir, "index.html"), []byte(mockHtml), 0o777); err != nil {
+			t.Fatalf("failed to write index.html: %v", err)
+		}
+		t.Chdir(tmpDir)
+
+		relFs := NewFileServer(8080, "/delta-streamer-ws.js", false, false)
+		_, err := relFs.Setup(".")
+		if err != nil {
+			t.Fatalf("failed to setup relative master path: %v", err)
+		}
+		mirroredPath := path.Join(relFs.mirrorPath, "index.html")
+		b, err := os.ReadFile(mirroredPath)
+		if err != nil {
+			t.Fatalf("expected mirrored file at '%v': %v", mirroredPath, err)
+		}
+		if !strings.Contains(string(b), "delta-streamer.js") {
+			t.Fatalf("expected mirrored index.html to be injected, got: %v", string(b))
+		}
 	})
 }
 
@@ -162,7 +195,7 @@ func Test_Start(t *testing.T) {
 	})
 
 	t.Run("file changes", func(t *testing.T) {
-		setupReadyFs := func(t *testing.T) (testFileSystem, chan error, chan string, context.Context) {
+		setupReadyFs := func(t *testing.T) (*Fileserver, testFileSystem, chan error, chan string, context.Context) {
 			t.Helper()
 			fs, testFileSystem := setup(t)
 			testFileSystem.addRootFile(t, "")
@@ -184,11 +217,11 @@ func Test_Start(t *testing.T) {
 			<-awaitFsStart
 			// Give the Start a moment to actually start, not just the routine
 			time.Sleep(time.Millisecond)
-			return testFileSystem, earlyFail, refreshChan, timeoutCtx
+			return fs, testFileSystem, earlyFail, refreshChan, timeoutCtx
 		}
 
 		t.Run("it should send a reload event on file changes", func(t *testing.T) {
-			testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
+			_, testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
 			testFile := testFileSystem.rootDirFilePaths[0]
 			os.WriteFile(testFile, []byte("changes!"), 0o755)
 
@@ -203,7 +236,7 @@ func Test_Start(t *testing.T) {
 		})
 
 		t.Run("it should send a reload event on file additions", func(t *testing.T) {
-			testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
+			_, testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
 			testFile := testFileSystem.addRootFile(t, "")
 			select {
 			case err := <-earlyFail:
@@ -212,6 +245,62 @@ func Test_Start(t *testing.T) {
 				testboil.FailTestIfDiff(t, got, "/"+filepath.Base(testFile))
 			case <-timeoutCtx.Done():
 				t.Fatal("failed to receive refresh within time")
+			}
+		})
+
+		t.Run("it should send a reload event when a file is atomically replaced", func(t *testing.T) {
+			_, testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
+			testFile := testFileSystem.rootDirFilePaths[0]
+			tmpFile := path.Join(testFileSystem.root, "replace.tmp")
+			if err := os.WriteFile(tmpFile, []byte(mockHtml), 0o755); err != nil {
+				t.Fatalf("failed to write tmp file: %v", err)
+			}
+			if err := os.Rename(tmpFile, testFile); err != nil {
+				t.Fatalf("failed to rename tmp file over test file: %v", err)
+			}
+
+			want := "/" + filepath.Base(testFile)
+			for {
+				select {
+				case err := <-earlyFail:
+					t.Fatalf("start failed: %v", err)
+				case got := <-refreshChan:
+					if got == want {
+						return
+					}
+				case <-timeoutCtx.Done():
+					t.Fatalf("failed to receive refresh for: %v within time", want)
+				}
+			}
+		})
+
+		t.Run("it should watch and mirror files in directories created after setup", func(t *testing.T) {
+			fs, testFileSystem, earlyFail, refreshChan, timeoutCtx := setupReadyFs(t)
+			newDir := path.Join(testFileSystem.root, "created-later")
+			if err := os.Mkdir(newDir, 0o755); err != nil {
+				t.Fatalf("failed to create dir: %v", err)
+			}
+			deadline := time.Now().Add(time.Second)
+			for !slices.Contains(fs.watcher.WatchList(), newDir) {
+				if time.Now().After(deadline) {
+					t.Fatalf("expected watcher to watch created dir: %v", newDir)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if err := os.WriteFile(path.Join(newDir, "later.html"), []byte(mockHtml), 0o755); err != nil {
+				t.Fatalf("failed to write file in new dir: %v", err)
+			}
+			for {
+				select {
+				case err := <-earlyFail:
+					t.Fatalf("start failed: %v", err)
+				case got := <-refreshChan:
+					if got == "/created-later/later.html" {
+						return
+					}
+				case <-timeoutCtx.Done():
+					t.Fatal("failed to receive refresh for file in created-later within time")
+				}
 			}
 		})
 	})

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"path"
@@ -36,7 +35,7 @@ type Fileserver struct {
 var ErrNoHeaderTagFound = errors.New("no header tag found")
 
 const deltaStreamer = `<!-- This script has been injected by wd-41 and allows hot reloads -->
-<script type="module" src="delta-streamer.js"></script>`
+<script type="module" src="/delta-streamer.js"></script>`
 
 func NewFileServer(wsPort int, wsPath string, forceReload, expectTLS bool) *Fileserver {
 	mirrorDir, err := os.MkdirTemp("", "wd-41_*")
@@ -58,7 +57,10 @@ func NewFileServer(wsPort int, wsPath string, forceReload, expectTLS bool) *File
 }
 
 func (fs *Fileserver) mirrorFile(origPath string) error {
-	relativePath := strings.ReplaceAll(origPath, fs.masterPath, "")
+	relativePath, err := filepath.Rel(fs.masterPath, origPath)
+	if err != nil {
+		return fmt.Errorf("failed to get relative path for: '%v', err: %v", origPath, err)
+	}
 	fileB, err := os.ReadFile(origPath)
 	if err != nil {
 		return fmt.Errorf("failed to read file on path: '%v', err: %v", origPath, err)
@@ -70,8 +72,8 @@ func (fs *Fileserver) mirrorFile(origPath string) error {
 	if injected {
 		ancli.PrintfNotice("injected delta-streamer script loading tag in: '%v'", origPath)
 	}
-	mirroredPath := path.Join(fs.mirrorPath, relativePath)
-	relativePathDir := path.Dir(mirroredPath)
+	mirroredPath := filepath.Join(fs.mirrorPath, relativePath)
+	relativePathDir := filepath.Dir(mirroredPath)
 	err = os.MkdirAll(relativePathDir, 0o755)
 	if err != nil {
 		return fmt.Errorf("failed to create relative dir: '%v', error: %v", relativePathDir, err)
@@ -114,14 +116,18 @@ func (fs *Fileserver) writeDeltaStreamerScript() error {
 }
 
 func (fs *Fileserver) Setup(pathToMaster string) (string, error) {
-	ancli.PrintfNotice("mirroring root: '%v'", pathToMaster)
-	fs.masterPath = pathToMaster
+	absPath, err := filepath.Abs(pathToMaster)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve absolute path for master: %w", err)
+	}
+	ancli.PrintfNotice("mirroring root: '%v'", absPath)
+	fs.masterPath = absPath
 	watcher, err := fsnotify.NewWatcher()
 	fs.watcher = watcher
 	if err != nil {
 		return "", fmt.Errorf("failed to create fsnotify watcher: %w", err)
 	}
-	err = wsInjectMaster(pathToMaster, fs.mirrorMaker)
+	err = wsInjectMaster(absPath, fs.mirrorMaker)
 	if err != nil {
 		return "", fmt.Errorf("failed to create websocket injected mirror: %v", err)
 	}
@@ -154,24 +160,44 @@ func (fs *Fileserver) Start(ctx context.Context) error {
 }
 
 func (fs *Fileserver) notifyPageUpdate(fileName string) {
-	// Make filename relative idempotently
-	fs.pageReloadChan <- strings.ReplaceAll(fileName, fs.masterPath, "")
+	relPath, err := filepath.Rel(fs.masterPath, fileName)
+	if err != nil {
+		ancli.Errf("failed to get relative path for: '%v', err: %v", fileName, err)
+		return
+	}
+	fs.pageReloadChan <- "/" + filepath.ToSlash(relPath)
 }
 
 func (fs *Fileserver) handleFileEvent(fsEv fsnotify.Event) {
-	if fsEv.Has(fsnotify.Write) {
-		ancli.PrintfNotice("noticed file write in orig file: '%v'", fsEv.Name)
-		fs.mirrorFile(fsEv.Name)
-		fs.notifyPageUpdate(fsEv.Name)
+	if !fsEv.Has(fsnotify.Write) && !fsEv.Has(fsnotify.Create) && !fsEv.Has(fsnotify.Rename) {
+		return
 	}
+	info, err := os.Stat(fsEv.Name)
+	if err != nil {
+		// The path may already be gone, for example a renamed-away temp file
+		if !errors.Is(err, os.ErrNotExist) {
+			ancli.Errf("failed to stat changed path: '%v', err: %v", fsEv.Name, err)
+		}
+		return
+	}
+	if info.IsDir() {
+		if fsEv.Has(fsnotify.Create) || fsEv.Has(fsnotify.Rename) {
+			if err := wsInjectMaster(fsEv.Name, fs.mirrorMaker); err != nil {
+				ancli.Errf("failed to watch created directory: '%v', err: %v", fsEv.Name, err)
+			}
+		}
+		return
+	}
+	ancli.PrintfNotice("noticed file change in orig file: '%v'", fsEv.Name)
+	if err := fs.mirrorFile(fsEv.Name); err != nil {
+		ancli.Errf("failed to mirror changed file: '%v', err: %v", fsEv.Name, err)
+		return
+	}
+	fs.notifyPageUpdate(fsEv.Name)
 }
 
 func wsInjectMaster(root string, do func(path string, d fs.DirEntry, err error) error) error {
-	err := filepath.WalkDir(root, do)
-	if err != nil {
-		log.Fatalf("Error walking the path %q: %v\n", root, err)
-	}
-	return nil
+	return filepath.WalkDir(root, do)
 }
 
 func injectScript(html []byte, scriptTag string) ([]byte, error) {

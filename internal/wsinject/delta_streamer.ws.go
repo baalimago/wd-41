@@ -23,11 +23,9 @@ function startWebsocket() {
   // Event handler for when a message is received from the server
   socket.addEventListener('message', function (event) {
     console.log('Message from server:', event.data);
-    let fileName = window.location.pathname.split('/').pop();
-    if (fileName === "") {
-      fileName = "/index.html"
-    } else {
-      fileName = "/" + fileName
+    let fileName = window.location.pathname;
+    if (fileName.endsWith("/")) {
+      fileName = fileName + "index.html";
     }
     // Reload page if it's detected that the current page has been altered
     if (event.data === fileName ||
